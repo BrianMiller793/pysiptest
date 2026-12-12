@@ -49,6 +49,7 @@ class SipDigestAuth():
 
     def get_new_cnonce(self, nonce):
         """ Get the client-supplied cnonce value. """
+        print('get_new_cnonce')
         dig = hashlib.sha256(
             ("%u:%s:%s:%s" % (self.nonce_count, nonce, time.ctime(), \
 	    os.urandom(64).hex())).encode('ascii')).hexdigest()
@@ -119,12 +120,12 @@ class SipDigestAuth():
 
         KD = lambda s, d: self.__H("%s:%s" % (s, d))
         A1_Value = lambda: '%s:%s:%s' % (username, self.challenge['realm'], password)
-        self.nonce_count = self.nonce_count + 1
+        # self.nonce_count = self.nonce_count + 1
         nc_value = '%08x' % self.nonce_count
 
         # For session digest, the A1 value is set just once
         if '-sess' in self.challenge['algorithm'] and self.__A1 is None:
-            self.cnonce = self.get_new_cnonce(self.challenge['nonce'])
+            #self.cnonce = self.get_new_cnonce(self.challenge['nonce'])
             self.__A1 = self.__H(A1_Value()) + ':' + self.challenge['nonce'] + ':' + self.cnonce
         else:
             self.__A1 = A1_Value()
@@ -142,8 +143,8 @@ class SipDigestAuth():
                 self.challenge['qop'] = 'auth'
 
             # Get new cnonce value for non-session authentication
-            if '-sess' not in self.challenge['algorithm']:
-                self.cnonce = self.get_new_cnonce(self.challenge['nonce'])
+            #if '-sess' not in self.challenge['algorithm']:
+            #    self.cnonce = self.get_new_cnonce(self.challenge['nonce'])
             request_digest = KD(self.__H(self.__A1), "%s:%s:%s:%s:%s" % \
                 (self.challenge['nonce'], nc_value, self.cnonce,
                  self.challenge['qop'], self.__H(A2)))

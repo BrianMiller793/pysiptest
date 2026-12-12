@@ -5,6 +5,7 @@ Protocol factory supporting SIP phone.
 
 import asyncio
 import copy
+from datetime import datetime
 import logging
 import socket
 import uuid
@@ -78,6 +79,10 @@ class SipPhoneClient:
         self._cseq_out_of_dialog += 1
         return self._cseq_out_of_dialog
 
+    def clear_recvd_msgs(self):
+        '''Clear all received SIP messages.'''
+        self.recvd_pkts.clear()
+
     def add_route_addr(self, sip_msg):
         '''Add the Route header and modify Via'''
         if self.route_addr:
@@ -131,10 +136,10 @@ class SipPhoneClient:
         :param method: Method name or code, starting from last received message.
         :retval str: Matching message, or None.'''
         for i in range(len(self.recvd_pkts)-1, -1, -1):
-            msg_line = self.recvd_pkts[i].splitlines()[0].split()[0:2]
+            msg_line = self.recvd_pkts[i][0].splitlines()[0].split()[0:2]
             logger.debug('msg_line=%s', msg_line)
             if method in msg_line:
-                return copy.copy(self.recvd_pkts[i])
+                return copy.deepcopy(self.recvd_pkts[i])
         return None
 
     def get_rcvd(self, method_code:str) -> list:
@@ -143,7 +148,7 @@ class SipPhoneClient:
         :param method: Method name or code, starting from first received message.
         :retval list: Matching messages, or empty list.'''
         return [ m for m in self.recvd_pkts
-            if method_code in m.splitlines()[0].split()[0:2] ]
+            if method_code in m[0].splitlines()[0].split()[0:2] ]
 
     ####################  TRANSPORT  ####################
     def connection_made(self, transport):
@@ -162,10 +167,10 @@ class SipPhoneClient:
 
     def connection_lost(self, exc):             # pylint: disable=W0613
         '''Base protcol: Called when a TCP/UDP connection is lost or closed.'''
-        logger.debug('')
+        logger.debug('%s', self.user_info['sipuri'])
         #self.sip_local_addr = None
         self.peer_addr = None
-        if self.on_con_lost is not None:
+        if self.on_con_lost:
             self.on_con_lost.set_result(True)
 
     def sipmsg_recvd(self, data):
@@ -173,7 +178,7 @@ class SipPhoneClient:
         sip_msg = data.decode()
         logger.debug('len=%i sip_msg=%s', \
             len(data), sip_msg)
-        self.recvd_pkts.append(copy.copy(sip_msg))
+        self.recvd_pkts.append( (copy.copy(sip_msg), datetime.now()) )
         sip_fields = hf.HeaderFieldValues(sip_msg)
         if sip_fields.getfield('Call-ID')[0] in self.state_callback:
             callback = self.state_callback.pop(sip_fields.getfield('Call-ID')[0])
@@ -250,6 +255,7 @@ class RegisterUnregister(SipPhoneClient):
         register.branch = self.reg_branch
         register.field('Via').via_params['branch'] = self.reg_branch
         register.field('CSeq').value = self.cseq_out_of_dialog
+        # pylint: disable=W0301
         # line= parameter is opaque, not in RFC
         register.field('Contact').value = \
             f'<sip:{self.user_info["extension"]}@'\
@@ -266,9 +272,9 @@ class RegisterUnregister(SipPhoneClient):
 
     def register_with_auth(self, sip_msg:str):
         '''State machine: Register with Authentication.'''
-        logger.debug('')
+        logger.debug('%s', self.user_info['sipuri'])
         assert isinstance(sip_msg, str)
-        assert self.user_info is not None
+        assert self.user_info
         # The message *should* be a 401 or 407
         sip_fields = hf.HeaderFieldValues(sip_msg)
         assert 'WWW-Authenticate' in sip_fields.field_names
@@ -298,12 +304,12 @@ class RegisterUnregister(SipPhoneClient):
 
     def registered(self, sip_msg:str):      # pylint: disable=W0613
         '''End state for registration, sets .wait'''
-        logger.debug('')
+        logger.debug('%s', self.user_info['sipuri'])
         code = int(sipmsg.Response.get_code(sip_msg))
         self.is_registered = 200 <= code < 300 and self.expires != 0
         # The user *should* be waiting on this.
         logger.debug('self.wait= %s', 'None' if self.wait is None else 'not None')
-        if self.wait is not None:
+        if self.wait:
             self.wait.set_result(True)
 
     def start_unregistration(self):
@@ -313,7 +319,7 @@ class RegisterUnregister(SipPhoneClient):
         if not self.is_registered:
             logger.debug('self.wait= %s',
                 'None' if self.wait is None else 'not None')
-            if self.wait is not None:
+            if self.wait:
                 self.wait.set_result(True)
             return
         if len(self.user_info) == 0:
@@ -376,7 +382,7 @@ class KeepAlive(RegisterUnregister):
 
     def sipmsg_recvd(self, data):
         '''Datagram Protocol: intercept OK from UAS.'''
-        logger.debug('')
+        logger.debug('%s', self.user_info['sipuri'])
         msg_dict = hf.HeaderFieldValues(data.decode())
         if self.ka_branch is None or \
                 self.ka_branch not in msg_dict.getfield('Via')[0]:
@@ -422,12 +428,13 @@ class AutoReply(KeepAlive):
         if sip_method in self.auto_reply:
             logger.debug('auto reply to %s', sip_method)
             # Append packet for later reference, respond, exit processing
-            self.recvd_pkts.append(copy.copy(sip_msg))
+            self.recvd_pkts.append( (copy.copy(sip_msg), datetime.now()) )
             response = sipmsg.Response(prev_msg=sip_msg, status_code=200, reason_phrase='OK')
             self.add_route_addr(response)
             response.field('Via').value = None
             #response.field('Via').via_params['address'] = \
             #    f'{self.sip_local_addr[0]}:{self.sip_local_addr[1]}'
+            # pylint: disable=W0301
             response.add_set_valid_field('Contact',
                 f'<sip:{self.user_info["extension"]}@'\
                 f'{self.sip_local_addr[0]}:{self.sip_local_addr[1]};'\
@@ -466,17 +473,18 @@ class AutoAnswer(AutoReply):
         :param rtp_endpoint: RTP endpoint object, for echo or playback
         '''
         super().__init__(**kwargs)
-        logger.debug('')
+        logger.debug('%s', self.user_info['sipuri'])
         self.rtp_endpoint = kwargs['rtp_endpoint'] \
             if 'rtp_endpoint' in kwargs else None
         self.is_available = kwargs['is_available'] if 'is_available' in kwargs else True
         self.in_a_call = False
+        self.ring = False       # True if 180 sent or received, not reset by phone
         self.dialog = {}
-        self.answer_queue = asyncio.Queue() # Packets to be sent for answer
+        self.answer_queue = None #asyncio.Queue() # Packets to be sent for answer
 
     def sipmsg_recvd(self, data):
         '''Process datagram for INVITE or ACK.'''
-        logger.debug('')
+        logger.debug('%s', self.user_info['sipuri'])
         if self.sip_fragment:
             logger.debug('reassembling sip_msg')
             data = self.sip_fragment + data
@@ -539,13 +547,14 @@ class AutoAnswer(AutoReply):
         '''Send the responses for a received INVITE message.
         The RTP client must already be started.'''
         logger.debug('Call-ID=%s', self.dialog['call_id'])
-        assert self.rtp_endpoint is not None
+        # assert self.rtp_endpoint is not None
+        if self.rtp_endpoint:
+            self.rtp_endpoint.dest_addr = rtp_sockname_from_sdp(sip_msg)
         # Request Message State:
         #  From: UAS user <sip:ext@dom>;tag=jfjfjfjf
         #  To: UAC user <sip:ext@dom>
         self.dialog['req_uri'] = sip_msg.split(maxsplit=2)[1]
         logger.debug('INVITE, req_uri=%s', self.dialog['req_uri'])
-        self.rtp_endpoint.dest_addr = rtp_sockname_from_sdp(sip_msg)
 
         logger.debug('sending:Trying')
         response = sipmsg.Response(
@@ -559,7 +568,8 @@ class AutoAnswer(AutoReply):
             f'{self.sip_local_addr[0]}:{self.sip_local_addr[1]};transport={self.socket_typename}>')
         support.insert_behave_fields(self.header_fields, response)
         response.sort()
-        self.answer_queue.put_nowait(response)
+        self.sendto(response)
+        #self.answer_queue.put_nowait(response)
 
         self.dialog['uas_tag'] = response.field('From').tag
         self.dialog['uac_tag'] = hf.gen_tag()
@@ -567,6 +577,7 @@ class AutoAnswer(AutoReply):
         self.dialog['uac_user'] = response.field('To').value
 
         logger.debug('sending:Ringing')
+        self.ring = True
         response = sipmsg.Response(
             prev_msg=sip_msg, status_code='180', reason_phrase='Ringing')
         self.add_route_addr(response)
@@ -574,21 +585,26 @@ class AutoAnswer(AutoReply):
         response.field('Via').via_params['address'] = \
             f'{self.sip_local_addr[0]}:{self.sip_local_addr[1]}'
         response.field('To').tag = self.dialog['uac_tag']
+        # pylint: disable=W0301
         response.add_set_valid_field('Contact',
             f'<sip:{self.user_info["extension"]}@'\
             f'{self.sip_local_addr[0]}:{self.sip_local_addr[1]};'\
             f'transport={self.socket_typename}>')
         support.insert_behave_fields(self.header_fields, response)
         response.sort()
-        self.answer_queue.put_nowait(response)
-        if not self.is_available:
-            # Expect to receive CANCEL
-            self.is_available = True
-            return
+        self.sendto(response)
+        #self.answer_queue.put_nowait(response)
+#        if not self.is_available:
+#            # Expect to receive CANCEL
+#            logger.debug('not self.is_available')
+#            self.answer_callback()
+#            return
 
         # pylint: disable=C0301
-        logger.debug('sending:Ringing:rtp_endpoint.begin, local_addr=%s, dest_addr=%s',
-            str(self.rtp_endpoint.local_addr), str(self.rtp_endpoint.dest_addr))
+        logger.debug('rtp_endpoint is None:%s', str(self.rtp_endpoint is None))
+        if not self.rtp_endpoint:
+            return
+
         self.rtp_endpoint.begin()
 
         logger.debug('sending:OK')
@@ -607,11 +623,12 @@ class AutoAnswer(AutoReply):
         response.add_set_valid_field('Content_Type', 'application/sdp')
         support.insert_behave_fields(self.header_fields, response)
         response.sort()
-        self.answer_queue.put_nowait(response)
+        self.sendto(response)
+        #self.answer_queue.put_nowait(response)
 
         # received ACK will trigger main state machine
         self.state_callback[response.field('Call_ID').value] = self.answer_ack
-        self.answer_callback()
+        #self.answer_callback()
 
     def answer_callback(self):
         '''Loop timer callback to simulate phone ringing behavior.'''
@@ -655,7 +672,7 @@ class AutoAnswer(AutoReply):
 
         # received ACK will trigger main state machine
         self.state_callback[response.field('Call_ID').value] = self.answer_indialog_ack
-        self.answer_callback()
+        #self.answer_callback()
 
     def answer_indialog_ack(self, sip_msg:str):  # pylint: disable=W0613
         '''ACK state for in-dialog INVITE sequence, basically place holder'''
@@ -667,7 +684,7 @@ class AutoAnswer(AutoReply):
         self.in_a_call = True
         logger.debug('self.wait= %s', 'None' if self.wait is None else 'not None')
         # The user *should* be waiting on this
-        if self.wait is not None:
+        if self.wait:
             try:
                 self.wait.set_result(True)
             except asyncio.InvalidStateError:
@@ -679,7 +696,7 @@ class AutoAnswer(AutoReply):
         # Expect OK, expect 487
         logger.debug('expecting 200')
         invite_msg = self.get_prev_sent('INVITE')
-        assert invite_msg is not None
+        assert invite_msg
 
         self.dialog['req_uri'] = invite_msg.request_uri
         cancel = sipmsg.Cancel(request_uri=invite_msg.request_uri)
@@ -695,19 +712,16 @@ class AutoAnswer(AutoReply):
     def cancel_callback(self, sip_msg:str):
         '''State machine callback for CANCEL INVITE sequence. Expect 200 response.'''
         code = sipmsg.Response.get_code(sip_msg)
+        logger.debug('code %s', code)
         if code == '200':
-            logger.debug('%s expected', code)
             self.state_callback[self.dialog['call_id']] = self.cancel_callback
         elif code == '487':
-            cancel_ack = support.sip_ack(sip_msg, self.user_info,
-                self.sip_local_addr, req_uri=self.dialog['req_uri'],
-                header_fields=self.header_fields, transport=self.socket_typename)
-            self.add_route_addr(cancel_ack)
-            support.insert_behave_fields(self.header_fields, cancel_ack)
-            self.sendto(cancel_ack)
+            ack = self.response_ack(sip_msg)
+            self.sendto(ack)
         else:
             logger.error('%s unexpected', code)
-        if self.wait is not None:
+
+        if self.wait:
             try:
                 self.wait.set_result(code == '200')
             except asyncio.InvalidStateError:
@@ -716,7 +730,7 @@ class AutoAnswer(AutoReply):
 
     def dial(self, recipient, route_addr=None):
         '''Initiate call to recipient (dialog). RTP must be ready.'''
-        logger.debug('')
+        logger.debug('%s', self.user_info['sipuri'])
         invite = support.sip_invite(self.sip_local_addr, self.user_info,
             recipient, self.rtp_endpoint.sdp_sockname,
             header_fields=self.header_fields, transport=self.socket_typename)
@@ -749,7 +763,7 @@ class AutoAnswer(AutoReply):
 
     def dial_callback(self, sip_msg:str):
         '''State machine callback for INVITE sequence. Expect response.'''
-        logger.debug('')
+        logger.debug('%s', self.user_info['sipuri'])
         code = sip_msg.split(maxsplit=2)[1]
         match code:
             case '100':
@@ -766,13 +780,22 @@ class AutoAnswer(AutoReply):
                 self.dial_200ok(sip_msg)
             case '407':
                 self.dial_407proxy_auth_req(sip_msg)
+            case '480':
+                self.dial_480temporarilyunavailable()
+                ack = self.response_ack(sip_msg)
+                self.sendto(ack)
             case '487':
                 self.dial_487requestterminated()
+                ack = self.response_ack(sip_msg)
+                self.sendto(ack)
             case '500':
                 self.dial_500servererror()
+                ack = self.response_ack(sip_msg)
+                self.sendto(ack)
             case _:
-                logger.error('received %s', code)
-                if self.wait is not None:
+                logger.error('%s received %s', self.user_info['sipuri'], code)
+                self.in_a_call = False
+                if self.wait:
                     self.wait.set_result(False)
 
     def dial_100trying(self, sip_msg:str):
@@ -784,6 +807,7 @@ class AutoAnswer(AutoReply):
 
     def dial_180ringing(self, sip_msg:str):
         '''State machine callback for 180 Ringing.'''
+        self.ring = True
         fields = hf.HeaderFieldValues(sip_msg)
         call_id = fields.getfield('Call-ID')[0]
         logger.debug('Call-ID=%s', call_id)
@@ -812,37 +836,51 @@ class AutoAnswer(AutoReply):
         self.dialog['uas_tag'] = fields.getfield('To')[0].split('=')[-1]
         if fields.getfield('Session-ID'):
             self.dialog['session_id'] = fields.getfield('Session-ID')[0]
+        # Need time-out here
+        logger.debug('%s self.is_available=%s', self.user_info['sipuri'], str(self.is_available))
+        if not self.is_available:
+            self.is_available = True
+            logger.debug('wait=%s', str(self.wait))
+            if self.wait:
+                self.wait.set_result(True)
+
+    def dial_480temporarilyunavailable(self):
+        '''State machine callback for 480 Temporarily Unavailable.'''
+        logger.debug('%s', self.user_info['sipuri'])
+        self.in_a_call = False
+        # No further processing
+        if self.wait:
+            logger.debug('wait.set_result(False)')
+            self.wait.set_result(False)
 
     def dial_487requestterminated(self):
         '''State machine callback for 487 Request Terminated.'''
-        logger.debug('')
+        logger.debug('%s', self.user_info['sipuri'])
+        self.in_a_call = False
         # No further processing
-        if self.wait is not None:
+        if self.wait:
             logger.debug('wait.set_result(False)')
             self.wait.set_result(False)
 
     def dial_500servererror(self):
         '''State machine callback for 500 Server Error.'''
-        logger.error('')
+        logger.error('%s', self.user_info['sipuri'])
+        self.in_a_call = False
         # No further processing
-        if self.wait is not None:
+        if self.wait:
             logger.error('wait.set_result(False)')
             self.wait.set_result(False)
 
     def dial_407proxy_auth_req(self, sip_msg:str):
         '''State machine callback for 407 Proxy Authentication Required.'''
-        logger.debug('')
+        logger.debug('%s', self.user_info['sipuri'])
         sip_fields = hf.HeaderFieldValues(sip_msg)
         # RFC 8760 - there may be more than one authenticate
         assert 'Proxy-Authenticate' in sip_fields.field_names
         # send ACK for 407
         to_field = sip_fields.getfield('To')[0]
         req_uri = to_field[to_field.find('<')+1 : to_field.find('>')]
-        auth_ack = support.sip_ack(sip_msg, self.user_info,
-            self.sip_local_addr, req_uri=req_uri, \
-            header_fields=self.header_fields, transport=self.socket_typename)
-        self.add_route_addr(auth_ack)
-        support.insert_behave_fields(self.header_fields, auth_ack)
+        auth_ack = self.response_ack(sip_msg, req_uri=req_uri)
         self.sendto(auth_ack)
 
         invite = self.get_prev_sent('INVITE')
@@ -863,6 +901,7 @@ class AutoAnswer(AutoReply):
 
     def dial_200ok(self, sip_msg:str):
         '''State machine callback for 200 OK w/SDP, respond with ACK'''
+        logger.debug('%s', self.user_info['sipuri'])
         # Get destination RTP endpoint
         self.rtp_endpoint.dest_addr = rtp_sockname_from_sdp(sip_msg)
         logger.debug('rtp_endpoint.begin, local_addr=%s, dest_addr=%s',
@@ -880,21 +919,26 @@ class AutoAnswer(AutoReply):
 
         # Send ACK
         self.in_a_call = True
-        ack = support.sip_ack(sip_msg, self.user_info, self.sip_local_addr,
-            req_uri=self.dialog['req_uri'], header_fields=self.header_fields, \
-            transport=self.socket_typename)
-        self.add_route_addr(ack)
-        support.insert_behave_fields(self.header_fields, ack)
+        ack = self.response_ack(sip_msg)
         self.sendto(ack)
         # The user *should* be waiting on this.
         logger.debug('dial_200ok: self.wait= %s', 'None' if self.wait is None else 'not None')
-        if self.wait is not None:
+        if self.wait:
             logger.debug('dial_200ok: wait.set_result(True)')
             self.wait.set_result(True)
 
+    def response_ack(self, sip_msg:str, req_uri=None):
+        '''Create an ACK from SIP Response message.'''
+        ack = support.sip_ack(sip_msg, self.user_info, self.sip_local_addr,
+            req_uri=req_uri if req_uri else self.dialog['req_uri'],
+            header_fields=self.header_fields, transport=self.socket_typename)
+        self.add_route_addr(ack)
+        support.insert_behave_fields(self.header_fields, ack)
+        return ack
+
     def hangup(self):
         '''Initiate end connection. Send BYE, wait for OK.'''
-        logger.debug('')
+        logger.debug('%s', self.user_info['sipuri'])
         assert 'call_id' in self.dialog
         assert 'req_uri' in self.dialog
         assert 'contact' in self.dialog
@@ -928,16 +972,16 @@ class AutoAnswer(AutoReply):
 
     def bye_200ok(self, sip_msg:str):   # pylint: disable=W0613
         '''Response from UAS after sending BYE.'''
-        logger.debug('')
+        logger.debug('%s', self.user_info['sipuri'])
         self.clear_endpoint()
         # The user *should* be waiting on this.
-        logger.debug('bye_200ok: self.wait= %s', 'None' if self.wait is None else 'not None')
-        if self.wait is not None:
+        logger.debug('self.wait= %s', 'None' if self.wait is None else 'not None')
+        if self.wait:
             self.wait.set_result(True)
 
     def bye_dialog(self, sip_msg:str):
         '''Received request from UAS to end dialog.'''
-        logger.debug('bye_dialog')
+        logger.debug('%s', self.user_info['sipuri'])
         bye_resp = sipmsg.Response(prev_msg=sip_msg, status_code=200, reason_phrase='OK')
         self.add_route_addr(bye_resp)
         bye_resp.field('Via').value = None
@@ -955,8 +999,11 @@ class AutoAnswer(AutoReply):
         # This can happen in the background of a task, and the `wait` may
         # be None.
         logger.debug('bye_dialog: self.wait= %s', 'None' if self.wait is None else 'not None')
-        if self.wait is not None:
-            self.wait.set_result(True)
+        if self.wait:
+            try:
+                self.wait.set_result(True)
+            except asyncio.exceptions.InvalidStateError as e:
+                logger.error(e)
 
     def cancel_dialog(self, sip_msg:str):
         '''Received request from UAS to cancel INVITE. Send OK, then 487'''
@@ -964,8 +1011,8 @@ class AutoAnswer(AutoReply):
         # Send SIP/2.0 200 OK
         # Send SIP/2.0 487 Request Terminated
         # Recv ACK sip:2001@192.168.2.53:5060 SIP/2.0
-        logger.debug('')
-        self.answer_queue = asyncio.Queue() # Dump queued answering packets
+        logger.debug('%s', self.user_info['sipuri'])
+        #self.answer_queue = asyncio.Queue() # Dump queued answering packets
 
         # 200 for CANCEL
         response = sipmsg.Response(prev_msg=sip_msg, status_code=200, reason_phrase='OK')
@@ -982,7 +1029,7 @@ class AutoAnswer(AutoReply):
         self.sendto(response)
 
         # 487 for INVITE
-        invite_sip = self.get_prev_rcvd('INVITE')
+        invite_sip = self.get_prev_rcvd('INVITE')[0]
         response = sipmsg.Response(
             prev_msg=invite_sip, status_code=487, reason_phrase='Request Terminated')
         self.add_route_addr(response)
@@ -1008,7 +1055,7 @@ class AutoAnswer(AutoReply):
         self.in_a_call = False
         logger.debug('self.wait= %s', 'None' if self.wait is None else 'not None')
         # The user *should* be waiting on this
-        if self.wait is not None:
+        if self.wait:
             try:
                 self.wait.set_result(True)
             except asyncio.InvalidStateError:
@@ -1018,7 +1065,8 @@ class AutoAnswer(AutoReply):
 
     def clear_endpoint(self):
         '''End state, clear endpoint data.'''
-        logger.debug('AutoAnswer:clear_endpoint')
-        self.rtp_endpoint.end()
+        logger.debug('clear_endpoint %s', self.user_info['sipuri'])
+        if self.rtp_endpoint:
+            self.rtp_endpoint.end()
         self.in_a_call = False
         self.dialog = {}

@@ -2,6 +2,7 @@
 
 '''Test environment setup for Behave test steps.'''
 
+import asyncio
 import csv
 import logging
 import os
@@ -10,6 +11,7 @@ import socket
 from pysiptest.sipphone import AutoAnswer
 from behave import fixture, use_fixture
 from behave.api.async_step import use_or_create_async_context
+from behave.log_capture import capture
 import testusers as td
 
 # Aastra
@@ -18,6 +20,7 @@ import testusers as td
 ROUTE_BOGUS_ADDR = ('64.19.65.25', 2525)
 SIPVIA_BOGUS_ADDR = ('192.168.4.214', 4242)
 LOGGER = None
+ASYNC_CONTEXT = None
 
 async def init_udp_transport(
     context, async_context, user_name, user_info):
@@ -79,7 +82,7 @@ async def init_tcp_transport(
                 user_info=user_info,
                 loop=async_context.loop,
                 header_fields=user_info['header_fields'],
-                keepalive=True,
+                keepalive=False,
                 ka_refresh=20,
                 route_addr=aastra_route_addr,
                 sip_local_addr=aastra_sip_addr),
@@ -97,16 +100,41 @@ async def init_tcp_transport(
         context.sip_xport[user_name][1].sip_local_addr)
     await register_user(context, user_name)
 
+###########################################
+
+def import_init_udp_transport(context, import_file_name):
+    '''Import user from Teo CSV and initialize user network transport.'''
+    async_context = ASYNC_CONTEXT
+    with open(import_file_name, 'r', encoding='utf-8') as ucusers:
+        reader = csv.DictReader(ucusers)
+        for row in reader:
+            user_name = row['username']
+            td.TEST_USERS[user_name] = {
+                'domain': 'teo',
+                'name': row['username'],
+                'extension': row['listedPhoneNumber'],
+                'sipuri': f'sip:{row["listedPhoneNumber"]}@teo',
+                'password': td.PASSWORD_DEFAULT,
+                'server': 'Docker',
+                'transport': AutoAnswer}
+
+            task = async_context.loop.create_task(
+                init_udp_transport(context, async_context,
+                    user_name, td.TEST_USERS[user_name]))
+            async_context.loop.run_until_complete(task)
+
+###########################################
+
 async def register_user(context, name):
     '''Register a user.
 
     :param context: Behave test context.
-    :param name: User name to unregister.
+    :param name: User name to register.
     '''
     user_protocol = context.sip_xport[name][1]
 
     user_protocol.wait = context.net_transport.loop.create_future()
-    user_protocol.start_registration(expires=600)
+    user_protocol.start_registration(expires=300)
     await user_protocol.wait
     user_protocol.wait = None
     LOGGER.debug('register_user:%s:is_registered=%s', name, user_protocol.is_registered)
@@ -117,9 +145,11 @@ async def unregister_user(context, name):
     :param context: Behave test context.
     :param name: User name to unregister.
     '''
+    LOGGER.debug('%s', name)
     user_protocol = context.sip_xport[name][1]
-    LOGGER.debug('unregister_user:%s:is_registered=%s', name, user_protocol.is_registered)
     if user_protocol.is_registered:
+        if user_protocol.rtp_endpoint:
+            user_protocol.rtp_endpoint.end()
         user_protocol.wait = context.net_transport.loop.create_future()
         user_protocol.start_unregistration()
         await user_protocol.wait
@@ -132,7 +162,7 @@ def net_transport(context):
     :param context: Behave test context.
     '''
     logging.info('fixture net_transport')
-    async_context = use_or_create_async_context(context, 'net_transport')
+    async_context = ASYNC_CONTEXT
 
     # Create the task for the client
     for user_key, user in td.TEST_USERS.items():
@@ -202,36 +232,19 @@ def test_logger(context):
     return LOGGER
 
 ###########################################
-def import_init_udp_transport(context, import_file_name):
-    '''Import user from Teo CSV and initialize user network transport.'''
-    async_context = use_or_create_async_context(context, 'net_transport')
-    with open(import_file_name, 'r', encoding='utf-8') as ucusers:
-        reader = csv.DictReader(ucusers)
-        for row in reader:
-            user_name = row['username']
-            td.TEST_USERS[user_name] = {
-                'domain': 'teo',
-                'name': row['username'],
-                'extension': row['listedPhoneNumber'],
-                'sipuri': f'sip:{row["listedPhoneNumber"]}@teo',
-                'password': td.PASSWORD_DEFAULT,
-                'server': 'Docker',
-                'transport': AutoAnswer}
 
-            task = async_context.loop.create_task(
-                init_udp_transport(context, async_context,
-                    user_name, td.TEST_USERS[user_name]))
-            async_context.loop.run_until_complete(task)
-
-###########################################
 def before_all(context):
     '''Set up configuration'''
     global LOGGER
-    context.config.logging_format = '%(asctime)s.%(msecs)03d %(levelname)-8s [%(filename)s:%(funcName)s:%(lineno)d] %(message)s'
+    global ASYNC_CONTEXT
+    ASYNC_CONTEXT = use_or_create_async_context(context, 'net_transport')
+    # pylint: disable=C0301
+    log_format = '%(asctime)s.%(msecs)03d %(levelname)-8s [%(filename)s:%(funcName)s:%(lineno)d] %(message)s'
+    context.config.logging_format = log_format
     context.config.logging_datefmt='%Y-%m-%d:%H:%M:%S'
+    context.config.setup_logging(filename='basecall.log', format=log_format)
     context.config.setup_logging()
     LOGGER = logging.getLogger()
-    LOGGER.debug('before_all')
 
 def before_tag(context, tag):
     '''Perform actions specific to tags.'''
@@ -240,8 +253,10 @@ def before_tag(context, tag):
         assert os.path.isfile(import_file_name)
         import_init_udp_transport(context, import_file_name)
 
-def before_feature(context, feature):
-    '''Set up environment prior to feature execution.'''
+def before_feature(context, feature): # pylint: disable=W0613
+    '''Set up test context.'''
+    LOGGER.debug('before_feature:net_transport')
+    use_fixture(net_transport, context)
 
 def before_scenario(context, scenario):
     '''Set up test context and skip marked scenarios.'''
@@ -259,25 +274,32 @@ def before_scenario(context, scenario):
     use_fixture(test_users, context)
     use_fixture(test_servers, context)
 
-def before_feature(context, feature): # pylint: disable=W0613
-    '''Set up test context.'''
-    LOGGER.debug('before_feature:net_transport')
-    use_fixture(net_transport, context)
+async def sleep(sleep_time):
+    '''Async operations for after_scenario'''
+    await asyncio.sleep(sleep_time)
 
-# pylint: disable=W0613
+@capture
+def after_scenario(context, scenario): # pylint: disable=W0613
+    '''Scenario clean-up and prep for next scenario'''
+    async_context = ASYNC_CONTEXT
+    task = async_context.loop.create_task(sleep(1))
+    async_context.loop.run_until_complete(task)
+    for _, xport in context.sip_xport.items():
+        xport[1].dialog = {}
+        xport[1].in_a_call = False
+        xport[1].recvd_pkts = []
+        xport[1].rcv_queue = asyncio.Queue()
+
+# pylint: disable=W0613,W0718
+@capture
 def after_feature(context, feature):
-    '''Unregister users after feature completed.'''
-    LOGGER.debug('after_feature')
-    async_context = use_or_create_async_context(context, 'net_transport')
-    for user_key, user in td.TEST_USERS.items():
-        LOGGER.debug('after_feature, user=%s', user_key)
-        if user['password'] is not None:
-            if hasattr(context, 'sip_xport') and \
-                hasattr(context.sip_xport[user_key][1], 'rtp_endpoint') and \
-                context.sip_xport[user_key][1].rtp_endpoint:
-                LOGGER.debug('after_feature, context rtp_endpoint.end()')
-                context.sip_xport[user_key][1].rtp_endpoint.end()
-            LOGGER.debug('after_feature, unregister user=%s', user_key)
-            task = async_context.loop.create_task(
-                unregister_user(context, user_key))
-            async_context.loop.run_until_complete(task)
+    '''Unregister users after feature completed. TODO: Figure out unreg async'''
+    async_context = ASYNC_CONTEXT
+    for _, xport in context.sip_xport.items():
+        if xport[1].is_registered:
+            if xport[1].rtp_endpoint:
+                xport[1].rtp_endpoint.end()
+            xport[1].wait = None
+            xport[1].start_unregistration()
+    task = async_context.loop.create_task(sleep(0.5))
+    async_context.loop.run_until_complete(task)

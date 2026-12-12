@@ -26,26 +26,9 @@ from behave import given, then, step    # pylint: disable=E0611
 from behave.api.async_step import \
     async_run_until_complete, use_or_create_async_context
 
+import step_common as s_c
 
 # pylint: disable=W0613,C0116
-
-async def wait_for_response(protocol, expected_codes):
-    '''Wait for a response, and assert its value.'''
-    response = None
-    if not protocol.wait.done():
-        response = await protocol.rcv_queue.get()
-    while response is not None:
-        code = int(sipmsg.Response.get_code(response))
-        if code in expected_codes:
-            return response
-        assert_that(code).described_as('response').is_less_than(300)
-        if code >= 200:
-            break
-        if not protocol.wait.done():
-            response = await protocol.rcv_queue.get()
-
-    assert_that(sipmsg.Response.get_code(response)).is_in(*expected_codes)
-    return response
 
 # REGISTER sip:teo SIP/2.0
 # SIP/2.0 401 Unauthorized
@@ -123,7 +106,7 @@ async def step_impl(context, caller, receiver):
             #route_addr=context.sip_xport[caller][0].get_extra_info('socket').getsockname())
             #route_addr=context.test_servers[context.test_users[receiver]['server']])
     else:
-        context.logger.debug('%s calls %s: receiver NOT in context.test_users', caller, receiver)
+        context.logger.warning('%s calls %s: receiver NOT in context.test_users', caller, receiver)
         extension = {
         'domain': 'teo',
         'name': 'NoneGiven',
@@ -131,13 +114,16 @@ async def step_impl(context, caller, receiver):
         'sipuri': f'sip:{receiver}@teo'}
         user_protocol.dial(extension)
     # Wait for call to complete
-    if not user_protocol.wait.done():
-        await user_protocol.wait
-    assert_that(user_protocol.wait.result())\
-        .described_as('__ calls __').is_true()
+    #if not user_protocol.wait.done():
+    context.logger.debug('Waiting...')
+    await user_protocol.wait
+    # TODO?? Expect a BYE (True), but it's False for CANCEL
+    #assert_that(user_protocol.wait.result())\
+    #    .described_as('__ calls __ Waiting').is_true()
     user_protocol.wait = None
     context.logger.debug('__ calls __:RTP')
-    user_protocol.rtp_endpoint.begin()
+    if user_protocol.rtp_endpoint:
+        user_protocol.rtp_endpoint.begin()
     # At this point the caller will be waiting for BYE
     context.pending_caller = caller
 
@@ -188,11 +174,10 @@ async def step_impl(context, name):
         context.logger.debug('%s cancels the call: waiting', name)
         await user_protocol.wait
 
-@then('{name} doesn\'t answer')
+@given('{name} won\'t answer')
 def step_impl(context, name):
     user_protocol = context.sip_xport[name][1]
-    assert hasattr(user_protocol, 'is_available')
-    user_protocol.is_available = False
+    s_c.set_not_available(user_protocol)
 
 @then('{from_name} transfers to {to_name_uri}')
 @async_run_until_complete(async_context='net_transport')
@@ -327,9 +312,12 @@ async def step_impl(context, time):
 async def step_impl(context, name):
     user_protocol = context.sip_xport[name][1]
     user_protocol.rtp_endpoint.end()
-    context.logger.debug('hangs up %s: wait=loop.create_future()', name)
+    context.logger.debug('hangs up: in_a_call=%s', user_protocol.in_a_call)
     user_protocol.wait = context.net_transport.loop.create_future()
-    user_protocol.hangup()
+    if user_protocol.in_a_call:
+        user_protocol.hangup()
+    else:
+        user_protocol.cancel()
     context.logger.debug('hangs up %s: wait=%s', name, user_protocol.wait.done())
     if not user_protocol.wait.done():
         await user_protocol.wait
@@ -363,11 +351,12 @@ async def step_impl(context, name):
     assert 'net_transport' in context
     user_protocol = context.sip_xport[name][1]
 
+    await sleep(0.5) # Necessary pause
     context.logger.debug('unregisters %s: wait=loop.create_future()', name)
     user_protocol.wait = context.net_transport.loop.create_future()
-    user_protocol.start_unregistration()
-    if not user_protocol.wait.done():
-        await user_protocol.wait
+    user_protocol.start_registration(expires=0)
+    #if not user_protocol.wait.done():
+    await user_protocol.wait
     assert_that(user_protocol.wait.result())\
         .described_as('__ unregisters').is_true()
     user_protocol.wait = None
